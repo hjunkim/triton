@@ -8,25 +8,28 @@ using tl.constexpr arithmetic.
 """
 
 
-def tile_to_dst_rank(pid_n: int, BLOCK_N: int, N: int, tp_size: int) -> int:
+def tile_to_dst_rank(pid_m: int, BLOCK_M: int, M: int, tp_size: int) -> int:
     """
-    Determine which rank owns the RS output chunk that tile (*, pid_n) writes to.
+    Determine which rank owns the RS output chunk that tile (pid_m, *) writes to.
 
-    Column partition: the output matrix [M, N] is split into tp_size column chunks.
-    Tile pid_n's starting column is pid_n * BLOCK_N. That column falls into
-    rank = (pid_n * BLOCK_N * tp_size) // N.
+    Row partition: the output matrix [M, N] is split into tp_size row shards.
+    Each rank owns M//tp_size contiguous rows. Tile pid_m's starting row is
+    pid_m * BLOCK_M, which falls into rank = (pid_m * BLOCK_M * tp_size) // M.
+
+    This matches torch.distributed.reduce_scatter_tensor which partitions along
+    dim=0 (rows) by default.
 
     Args:
-        pid_n: tile column index (0-based)
-        BLOCK_N: tile width in elements
-        N: total output columns
+        pid_m: tile row index (0-based)
+        BLOCK_M: tile height in elements
+        M: total output rows
         tp_size: tensor parallelism degree (2 or 4)
 
     Returns:
         Destination rank in [0, tp_size)
     """
-    col_start = pid_n * BLOCK_N
-    rank = (col_start * tp_size) // N
+    row_start = pid_m * BLOCK_M
+    rank = (row_start * tp_size) // M
     return min(rank, tp_size - 1)
 
 
@@ -35,7 +38,6 @@ def compute_rs_offset(
     pid_n: int,
     M: int,
     N: int,
-    local_rank: int,
     tp_size: int,
     BLOCK_M: int,
     BLOCK_N: int,
@@ -47,17 +49,15 @@ def compute_rs_offset(
     The RS output buffer for each rank has shape [M//tp_size, N] laid out
     row-major as a flat array of (M//tp_size) * N elements.
 
-    The tile at (pid_m, pid_n) writes a (BLOCK_M, BLOCK_N) block. Its position
-    in the destination buffer depends on:
-      - pid_m determines the row offset within the shard
-      - pid_n determines the column offset, adjusted for the rank's column range
+    Row partition: dst_rank owns rows [dst_rank * M_shard, (dst_rank+1) * M_shard).
+    The tile's global row is pid_m * BLOCK_M. Its row within the shard is
+    (pid_m * BLOCK_M) % M_shard.
 
     Args:
         pid_m: tile row index
         pid_n: tile column index
         M: total output rows
         N: total output columns
-        local_rank: this GPU's rank (used for row partitioning in RS)
         tp_size: tensor parallelism degree
         BLOCK_M: tile height
         BLOCK_N: tile width
@@ -66,11 +66,7 @@ def compute_rs_offset(
         Flat element offset into the [M//tp_size, N] RS buffer
     """
     M_shard = M // tp_size
-    # Row offset: pid_m * BLOCK_M gives the global row. For RS, each rank owns
-    # M_shard rows. The tile's row within the shard:
-    row_in_shard = pid_m * BLOCK_M % M_shard
-    # Column offset: pid_n * BLOCK_N is the global column, but within the RS buffer
-    # we store the full N columns (the reduce happens across ranks, not across columns)
+    row_in_shard = (pid_m * BLOCK_M) % M_shard
     col = pid_n * BLOCK_N
     return row_in_shard * N + col
 

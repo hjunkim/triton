@@ -18,8 +18,6 @@ Returns
 
 from __future__ import annotations
 
-import math
-
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup

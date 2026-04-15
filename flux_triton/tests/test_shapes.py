@@ -10,43 +10,42 @@ from flux_triton.kernels.utils import (
 
 
 class TestTileToDstRank:
-    """Test that every output tile maps to exactly one destination rank."""
+    """Test that every output tile maps to exactly one destination rank (row partition)."""
 
     def test_tp2_square(self):
-        # M=N=4096, BLOCK_N=128, tp_size=2 → N/BLOCK_N=32 tiles per row
-        # First 16 tiles → rank 0, last 16 tiles → rank 1
-        assert tile_to_dst_rank(pid_n=0, BLOCK_N=128, N=4096, tp_size=2) == 0
-        assert tile_to_dst_rank(pid_n=15, BLOCK_N=128, N=4096, tp_size=2) == 0
-        assert tile_to_dst_rank(pid_n=16, BLOCK_N=128, N=4096, tp_size=2) == 1
-        assert tile_to_dst_rank(pid_n=31, BLOCK_N=128, N=4096, tp_size=2) == 1
+        # M=4096, BLOCK_M=128, tp_size=2 → M/BLOCK_M=32 row tiles
+        # First 16 row tiles → rank 0, last 16 → rank 1
+        assert tile_to_dst_rank(pid_m=0, BLOCK_M=128, M=4096, tp_size=2) == 0
+        assert tile_to_dst_rank(pid_m=15, BLOCK_M=128, M=4096, tp_size=2) == 0
+        assert tile_to_dst_rank(pid_m=16, BLOCK_M=128, M=4096, tp_size=2) == 1
+        assert tile_to_dst_rank(pid_m=31, BLOCK_M=128, M=4096, tp_size=2) == 1
 
     def test_tp4_square(self):
-        # N=4096, BLOCK_N=128, tp_size=4 → 32 tiles, 8 per rank
-        assert tile_to_dst_rank(pid_n=0, BLOCK_N=128, N=4096, tp_size=4) == 0
-        assert tile_to_dst_rank(pid_n=7, BLOCK_N=128, N=4096, tp_size=4) == 0
-        assert tile_to_dst_rank(pid_n=8, BLOCK_N=128, N=4096, tp_size=4) == 1
-        assert tile_to_dst_rank(pid_n=16, BLOCK_N=128, N=4096, tp_size=4) == 2
-        assert tile_to_dst_rank(pid_n=24, BLOCK_N=128, N=4096, tp_size=4) == 3
+        # M=4096, BLOCK_M=128, tp_size=4 → 32 row tiles, 8 per rank
+        assert tile_to_dst_rank(pid_m=0, BLOCK_M=128, M=4096, tp_size=4) == 0
+        assert tile_to_dst_rank(pid_m=7, BLOCK_M=128, M=4096, tp_size=4) == 0
+        assert tile_to_dst_rank(pid_m=8, BLOCK_M=128, M=4096, tp_size=4) == 1
+        assert tile_to_dst_rank(pid_m=16, BLOCK_M=128, M=4096, tp_size=4) == 2
+        assert tile_to_dst_rank(pid_m=24, BLOCK_M=128, M=4096, tp_size=4) == 3
 
-    def test_tp4_mlp_up_proj(self):
-        # N=11008, BLOCK_N=128, tp_size=4
-        # cdiv(11008, 128) = 86 tiles
-        # Tiles per rank ≈ 21-22 (not perfectly divisible)
-        num_tiles_n = (11008 + 128 - 1) // 128  # 86
-        for pid_n in range(num_tiles_n):
-            rank = tile_to_dst_rank(pid_n=pid_n, BLOCK_N=128, N=11008, tp_size=4)
+    def test_tp4_mlp_prefill(self):
+        # M=2048, BLOCK_M=128, tp_size=4
+        # cdiv(2048, 128) = 16 row tiles, 4 per rank
+        num_tiles_m = (2048 + 128 - 1) // 128  # 16
+        for pid_m in range(num_tiles_m):
+            rank = tile_to_dst_rank(pid_m=pid_m, BLOCK_M=128, M=2048, tp_size=4)
             assert 0 <= rank < 4
 
     def test_all_ranks_covered(self):
         """Every rank gets at least one tile for typical shapes."""
         for tp_size in [2, 4]:
-            for N in [4096, 11008]:
-                num_tiles_n = (N + 128 - 1) // 128
+            for M in [4096, 2048]:
+                num_tiles_m = (M + 128 - 1) // 128
                 ranks_seen = set()
-                for pid_n in range(num_tiles_n):
-                    ranks_seen.add(tile_to_dst_rank(pid_n, 128, N, tp_size))
+                for pid_m in range(num_tiles_m):
+                    ranks_seen.add(tile_to_dst_rank(pid_m, 128, M, tp_size))
                 assert ranks_seen == set(range(tp_size)), (
-                    f"N={N}, tp={tp_size}: ranks_seen={ranks_seen}"
+                    f"M={M}, tp={tp_size}: ranks_seen={ranks_seen}"
                 )
 
 
@@ -58,39 +57,30 @@ class TestComputeRsOffset:
         shard_size = (M // tp_size) * N  # elements in one rank's RS buffer
         num_pid_m = M // BLOCK_M
         num_pid_n = N // BLOCK_N
-        for local_rank in range(tp_size):
-            for pid_m in range(num_pid_m):
-                for pid_n in range(num_pid_n):
-                    offset = compute_rs_offset(
-                        pid_m, pid_n, M, N, local_rank, tp_size, BLOCK_M, BLOCK_N
-                    )
-                    assert 0 <= offset < shard_size, (
-                        f"offset {offset} out of bounds for shard_size {shard_size}"
-                    )
+        for pid_m in range(num_pid_m):
+            for pid_n in range(num_pid_n):
+                offset = compute_rs_offset(
+                    pid_m, pid_n, M, N, tp_size, BLOCK_M, BLOCK_N
+                )
+                assert 0 <= offset < shard_size, (
+                    f"offset {offset} out of bounds for shard_size {shard_size}"
+                )
 
     def test_no_overlap_same_rank(self):
-        """Different tiles targeting the same destination rank must write to different offsets.
-
-        RS partitions by rows: rank r owns rows [r * M_shard, (r+1) * M_shard).
-        The destination row-rank for tile pid_m is (pid_m * BLOCK_M * tp_size) // M.
-        Tiles that go to the same destination rank must not share an offset.
-        """
+        """Different tiles targeting the same destination rank must write to different offsets."""
         M, N, tp_size, BLOCK_M, BLOCK_N = 4096, 4096, 2, 128, 128
-        M_shard = M // tp_size
         num_pid_m = M // BLOCK_M
         num_pid_n = N // BLOCK_N
-        local_rank = 0
         offsets = set()
         for pid_m in range(num_pid_m):
             for pid_n in range(num_pid_n):
-                # RS is row-partitioned: destination rank determined by the row shard
-                dst_rank_m = min((pid_m * BLOCK_M * tp_size) // M, tp_size - 1)
+                dst_rank = tile_to_dst_rank(pid_m, BLOCK_M, M, tp_size)
                 offset = compute_rs_offset(
-                    pid_m, pid_n, M, N, local_rank, tp_size, BLOCK_M, BLOCK_N
+                    pid_m, pid_n, M, N, tp_size, BLOCK_M, BLOCK_N
                 )
-                key = (dst_rank_m, offset)
+                key = (dst_rank, offset)
                 assert key not in offsets, (
-                    f"Collision at dst_rank_m={dst_rank_m}, offset={offset} "
+                    f"Collision at dst_rank={dst_rank}, offset={offset} "
                     f"(pid_m={pid_m}, pid_n={pid_n})"
                 )
                 offsets.add(key)

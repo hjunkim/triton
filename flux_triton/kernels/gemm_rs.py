@@ -124,10 +124,10 @@ def gemm_rs_kernel(
     # ------------------------------------------------------------------
     # 4. Epilogue — ReduceScatter via remote atomic add
     # ------------------------------------------------------------------
-    # Determine which rank owns this tile's column range.
-    # Formula mirrors tile_to_dst_rank() in kernels/utils.py.
+    # Determine which rank owns this tile's row range.
+    # Row partition: mirrors tile_to_dst_rank() in kernels/utils.py.
     dst_rank = tl.minimum(
-        (pid_n * BLOCK_N * tp_size) // N,
+        (pid_m * BLOCK_M * tp_size) // M,
         tp_size - 1,
     )
 
